@@ -6,6 +6,7 @@ enum { KEY_LEFT = 0x100, KEY_RIGHT, KEY_UP, KEY_DOWN, KEY_HOME, KEY_END, KEY_DEL
 void keyboard_init(void);
 int  keyboard_pop_key(void);
 int  keyboard_shift_down(void);
+int  keyboard_ctrl_down(void);
 int  mouse_x_now(void);
 int  mouse_y_now(void);
 #endif

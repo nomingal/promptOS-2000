@@ -37,6 +37,7 @@ static void keyboard_push_key(int c) {
 }
 
 int keyboard_shift_down(void) { return shift_pressed; }
+int keyboard_ctrl_down(void) { return ctrl_pressed; }
 int mouse_x_now(void) { return mouse_x; }
 int mouse_y_now(void) { return mouse_y; }
 

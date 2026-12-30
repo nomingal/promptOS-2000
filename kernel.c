@@ -7,6 +7,7 @@
 #include "rtc.h"
 #include "notepad.h"
 #include "calc.h"
+#include "desktop.h"
 #include "ports.h"
 
 typedef struct {
@@ -175,14 +176,13 @@ static void set_minimized(int id, int min) {
     ui_dirty = 1;
 }
 
-static int desk_sel = -1, ctx_open, ctx_x, ctx_y;
 static uint32_t last_click;
 static int last_target = -1;
-static const int desk_win[3] = {1, 2, 0};
-static const char* desk_name[3] = {"Notepad", "Calculator", "About"};
-static const char* ctx_items[2] = {"Refresh", "New Text Document"};
+static int desk_focus;       /* keys go to the desktop */
+static int rs_win = -1, rs_edge, rs_mx, rs_my, rs_x, rs_y, rs_w, rs_h;
 
 static void open_window(int id) {
+    desk_focus = 0;
     windows[id].visible = 1;
     windows[id].minimized = 0;
     bring_to_front(id);
@@ -232,13 +232,17 @@ static void process_input(void) {
         if ((key & 0xFFF) == KEY_META || key == (KEY_CTRL | 27) ||
             (start_menu_open && (key & 0xFFF) == 27)) {
             start_menu_open = (key & 0xFFF) == 27 && !(key & KEY_CTRL) ? 0 : !start_menu_open;
-            ctx_open = 0;
+            desk_menu_visible = 0;
             notepad_close_menu();
             ui_dirty = 1;
             continue;
         }
-        if (get_top_visible_window() == 1) notepad_key(key);
-        if (get_top_visible_window() == 2) calc_key(key & 0xFFF);
+        if (desk_focus) {
+            int id = desk_key(key);
+            if (id >= 0) open_window(id);
+        }
+        else if (get_top_visible_window() == 1) notepad_key(key);
+        else if (get_top_visible_window() == 2) calc_key(key & 0xFFF);
         ui_dirty = 1;
     }
 
@@ -257,17 +261,19 @@ static void process_input(void) {
             if (w->visible && !w->minimized && mouse_x >= w->x && mouse_x < w->x + w->w &&
                 mouse_y >= w->y && mouse_y < w->y + w->h) on_window = 1;
         }
-        ctx_open = !on_window;
+        desk_menu_visible = 0;
+        if (!on_window) { desk_menu_open(mouse_x, mouse_y); desk_focus = 1; }
         start_menu_open = 0;
         notepad_close_menu();
-        ctx_x = mouse_x > (int)screen_w - 150 ? (int)screen_w - 150 : mouse_x;
-        ctx_y = mouse_y > (int)screen_h - 94 ? (int)screen_h - 94 : mouse_y;
         ui_dirty = 1;
     }
 
     if (left_just_released) {
         dragging_win = -1;
         notepad_release();
+        desk_release();
+        rs_win = -1;
+        ui_dirty = 1;
         if (pressed_max_win != -1) {
             window_t* w = &windows[pressed_max_win];
             pressed_max_win = -1;
@@ -311,6 +317,25 @@ static void process_input(void) {
         }
     }
 
+    if (rs_win != -1 && left_down) {
+        window_t* w = &windows[rs_win];
+        int minw = rs_win == 0 ? 450 : 220, minh = rs_win == 0 ? 250 : 130;
+        int dx = mouse_x - rs_mx, dy = mouse_y - rs_my;
+        if (rs_edge & 2) w->w = rs_w + dx < minw ? minw : rs_w + dx;
+        if (rs_edge & 1) { w->w = rs_w - dx < minw ? minw : rs_w - dx; w->x = rs_x + rs_w - w->w; }
+        if (rs_edge & 8) {
+            w->h = rs_h + dy > tb_y - rs_y ? tb_y - rs_y : rs_h + dy;
+            if (w->h < minh) w->h = minh;
+        }
+        if (rs_edge & 4) {
+            int h = rs_h - dy < minh ? minh : rs_h - dy;
+            if (h > rs_y + rs_h) h = rs_y + rs_h;
+            w->h = h; w->y = rs_y + rs_h - h;
+        }
+        ui_dirty = 1;
+        return;
+    }
+
     if (dragging_win != -1 && left_down) {
         windows[dragging_win].x = mouse_x - drag_offset_x;
         windows[dragging_win].y = mouse_y - drag_offset_y;
@@ -319,18 +344,14 @@ static void process_input(void) {
         return;
     }
 
-    if (left_down && !left_just_pressed) notepad_drag(mouse_x, mouse_y);
+    if (left_down && !left_just_pressed) { notepad_drag(mouse_x, mouse_y); desk_drag(mouse_x, mouse_y); }
     if (!left_just_pressed) return;
 
-    if (ctx_open) {
-        ctx_open = 0;
+    if (desk_menu_visible) {
+        int id = desk_menu_click(mouse_x, mouse_y);
+        if (id >= 0) open_window(id);
         ui_dirty = 1;
-        if (mouse_x >= ctx_x && mouse_x < ctx_x + 150 && mouse_y >= ctx_y && mouse_y < ctx_y + 46) {
-            int i = (mouse_y - ctx_y - 3) / 20;
-            if (i == 0) desk_sel = -1;
-            if (i == 1) open_window(1);
-            return;
-        }
+        return;
     }
 
     // Click on Start button (55px wide)
@@ -369,6 +390,7 @@ static void process_input(void) {
     } else notepad_close_menu();
 
     // Click on open window buttons in the Taskbar
+    if (mouse_y >= tb_y) desk_focus = 0;
     int btn_x = 68;
     int top_win = get_top_visible_window();
     for (int i = 0; i < MAX_WINDOWS; i++) {
@@ -397,6 +419,22 @@ static void process_input(void) {
             mouse_y >= win->y && mouse_y <= win->y + win->h) {
 
             bring_to_front(id);
+            desk_focus = 0;
+
+            int edge = 0;
+            if (id != 2 && !win->maximized) {
+                if (mouse_x < win->x + 5) edge |= 1;
+                if (mouse_x >= win->x + win->w - 5) edge |= 2;
+                if (mouse_y < win->y + 5) edge |= 4;
+                if (mouse_y >= win->y + win->h - 5) edge |= 8;
+            }
+            if (edge) {
+                rs_win = id; rs_edge = edge;
+                rs_mx = mouse_x; rs_my = mouse_y;
+                rs_x = win->x; rs_y = win->y; rs_w = win->w; rs_h = win->h;
+                ui_dirty = 1;
+                return;
+            }
 
             if (point_in_close_btn(win, mouse_x, mouse_y)) {
                 pressed_close_win = id;
@@ -435,12 +473,9 @@ static void process_input(void) {
     }
 
     if (mouse_y < tb_y) {
-        desk_sel = -1;
-        for (int i = 0; i < 3; i++)
-            if (mouse_x >= 8 && mouse_x < 88 && mouse_y >= 12 + i * 68 && mouse_y < 68 + i * 68) {
-                desk_sel = i;
-                if (double_click(10 + i)) open_window(desk_win[i]);
-            }
+        desk_focus = 1;
+        int id = desk_press(mouse_x, mouse_y, keyboard_ctrl_down());
+        if (id >= 0) open_window(id);
         ui_dirty = 1;
     }
 }
@@ -519,13 +554,7 @@ static void render_desktop(void) {
     // 1. Official Windows 2000 desktop wallpaper (#3A6EA5)
     draw_rect(0, 0, screen_w, screen_h, 0x3A6EA5);
 
-    for (int i = 0; i < 3; i++) {
-        int y = 12 + i * 68, w = measure_string(desk_name[i]);
-        static const int ids[3] = {ICON_NOTEPAD, 7, ICON_ABOUT};
-        draw_icon_scaled(32, y, ids[i], 2);
-        if (desk_sel == i) draw_rect(46 - w / 2, y + 36, w + 4, 15, 0x0A246A);
-        draw_string(48 - w / 2, y + 37, desk_name[i], 0xFFFFFF);
-    }
+    desk_draw();
 
     // 2. Render visible, non-minimized windows in Z-order
     int top_win = get_top_visible_window();
@@ -652,15 +681,7 @@ static void render_desktop(void) {
         }
     }
 
-    if (ctx_open) {
-        draw_3d_box(ctx_x, ctx_y, 150, 46, 0xD4D0C8, 0);
-        for (int i = 0; i < 2; i++) {
-            int y = ctx_y + 3 + i * 20;
-            int hov = mouse_x >= ctx_x && mouse_x < ctx_x + 150 && mouse_y >= y && mouse_y < y + 20;
-            if (hov) draw_rect(ctx_x + 3, y, 144, 20, 0x0A246A);
-            draw_string(ctx_x + 20, y + 3, ctx_items[i], hov ? 0xFFFFFF : 0x000000);
-        }
-    }
+    desk_menu_draw(mouse_x, mouse_y);
 
     if (anim_on) {
         draw_rect(anim_x, anim_y, anim_w, 2, 0x000000);
@@ -683,7 +704,7 @@ void kmain(multiboot_info_t* mbi) {
     total_ram_mb = (mbi->mem_upper / 1024) + 1;
 
     windows[0] = (window_t){0, ICON_ABOUT,   "About promptOS 2000",    110, 90,  450, 250, 1, 0, 0, 0, 0, 0, 0};
-    windows[1] = (window_t){1, ICON_NOTEPAD, "Untitled - Notepad", 240, 220, 450, 260, 1, 0, 0, 0, 0, 0, 0};
+    windows[1] = (window_t){1, ICON_NOTEPAD, "Untitled - Notepad", 240, 220, 450, 260, 0, 0, 0, 0, 0, 0, 0};
 
     windows[2] = (window_t){2, 7, "Calculator", 720, 340, 200, 186, 0, 0, 0, 0, 0, 0, 0};
 

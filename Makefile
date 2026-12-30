@@ -6,7 +6,7 @@ ASFLAGS = -f elf32
 CFLAGS = -m32 -ffreestanding -fno-stack-protector -fno-pic -mno-sse -mno-sse2 -mno-mmx -fno-tree-loop-distribute-patterns -O2 -Wall -Wextra
 LDFLAGS = -m elf_i386 -T linker.ld
 
-C_SOURCES = kernel.c gdt.c idt.c graphics.c notepad.c calc.c mouse.c keyboard.c rtc.c
+C_SOURCES = kernel.c gdt.c idt.c graphics.c notepad.c calc.c desktop.c mouse.c keyboard.c rtc.c
 OBJS = boot.o $(C_SOURCES:.c=.o)
 
 all: fonte
