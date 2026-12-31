@@ -2,13 +2,15 @@
 #include "desktop.h"
 #include "graphics.h"
 #include "keyboard.h"
+#include "notepad.h"
 #include "rtc.h"
-#define N 3
+#define N 4
 typedef struct { const char* name; int icon, win, x, y, sel, gone, ox, oy, was; } item_t;
 static item_t it[N] = {
     {"Notepad", ICON_NOTEPAD, 1, 32, 12, 0, 0, 0, 0, 0},
     {"Calculator", 7, 2, 32, 80, 0, 0, 0, 0, 0},
     {"About", ICON_ABOUT, 0, 32, 148, 0, 0, 0, 0, 0},
+    {"File Explorer", ICON_EXPLORER, 3, 32, 216, 0, 0, 0, 0, 0},
 };
 enum { IDLE, PRESSED, MOVING, BAND };
 static int mode, sx, sy, ex, ey, last = -1, menu_x, menu_y;
@@ -53,9 +55,15 @@ void desk_drag(int mx, int my) {
         }
     if (mode == BAND) {
         int x0 = mx < sx ? mx : sx, x1 = mx < sx ? sx : mx, y0 = my < sy ? my : sy, y1 = my < sy ? sy : my;
-        for (int i = 0; i < N; i++)
+        for (int i = 0; i < N; i++) {
+            int w = measure_string(it[i].name);
+            int ix0 = it[i].x + 14 - w / 2;
+            int ix1 = ix0 + w + 4;
+            if (ix0 > it[i].x) ix0 = it[i].x;
+            if (ix1 < it[i].x + 32) ix1 = it[i].x + 32;
             it[i].sel = !it[i].gone && (it[i].was ||
-                (x1 >= it[i].x && x0 <= it[i].x + 32 && y1 >= it[i].y && y0 <= it[i].y + 50));
+                (x1 >= ix0 && x0 <= ix1 && y1 >= it[i].y && y0 <= it[i].y + 51));
+        }
     }
 }
 void desk_release(void) { mode = IDLE; }
@@ -67,7 +75,7 @@ static int run(int a) {
     if (a == 2) select_all(1);
     if (a == 3) for (int i = 0, row = 0; i < N; i++) if (!it[i].gone) { it[i].x = 32; it[i].y = 12 + 68 * row++; }
     if (a == 4) for (int i = 0; i < N; i++) it[i].gone = 0;
-    if (a == 5) return 1;
+    if (a == 5) { notepad_new(); return 1; }
     return -1;
 }
 int desk_key(int key) {

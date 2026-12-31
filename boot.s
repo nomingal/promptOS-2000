@@ -1,21 +1,23 @@
 ; boot.s - Multiboot entry point, GDT/IDT helpers, and ISR/IRQ stubs for promptOS
-MBOOT_MAGIC       equ 0x1BADB002
-MBOOT_PAGE_ALIGN  equ 1 << 0
-MBOOT_MEM_INFO    equ 1 << 1
-MBOOT_VIDEO_MODE  equ 1 << 2
-MBOOT_FLAGS       equ MBOOT_PAGE_ALIGN | MBOOT_MEM_INFO | MBOOT_VIDEO_MODE
-MBOOT_CHECKSUM    equ -(MBOOT_MAGIC + MBOOT_FLAGS)
+MBOOT_MAGIC     equ 0x1BADB002
+MBOOT_PAGE_ALIGN equ 1 << 0
+MBOOT_MEM_INFO   equ 1 << 1
+MBOOT_VIDEO_MODE equ 1 << 2
+MBOOT_FLAGS      equ MBOOT_PAGE_ALIGN | MBOOT_MEM_INFO | MBOOT_VIDEO_MODE
+MBOOT_CHECKSUM   equ -(MBOOT_MAGIC + MBOOT_FLAGS)
 
+; Multiboot 1 header. Because flag bit 16 (address fields) is NOT set,
+; the video fields follow the checksum immediately: mode_type, width,
+; height, depth. Do not insert the five address fields here.
 section .multiboot
 align 4
     dd MBOOT_MAGIC
     dd MBOOT_FLAGS
     dd MBOOT_CHECKSUM
-    dd 0, 0, 0, 0, 0
-    dd 0
-    dd 1024
-    dd 768
-    dd 32
+    dd 0          ; mode_type = linear graphics
+    dd 1024       ; preferred width
+    dd 768        ; preferred height
+    dd 32         ; preferred depth
 
 section .bss
 align 16
@@ -28,6 +30,7 @@ global _start
 extern kmain
 
 _start:
+    cld
     mov esp, stack_top
     push ebx
     call kmain

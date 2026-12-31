@@ -4,7 +4,7 @@
 #include "rtc.h"
 static double value, acc;
 static int op, error;
-static char entry[20];      /* number being typed; empty = show value */
+static char entry[20]; /* number being typed; empty = show value */
 static int elen;
 static char pressed;
 static uint32_t pressed_at;
@@ -13,7 +13,7 @@ static const char keys[4][5] = {"789/C", "456*<", "123-~", "0 .+="};
 void calc_init(void) {
     uint32_t cr0;
     __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
-    cr0 &= ~0xCu;            /* clear EM and TS */
+    cr0 &= ~0xCu; /* clear EM and TS */
     __asm__ volatile("mov %0, %%cr0; fninit" : : "r"(cr0));
 }
 static void parse(void) {
@@ -68,14 +68,22 @@ void calc_key(int k) {
     if (k >= '0' && k <= '9') {
         if (digits(has_dot()) >= (has_dot() ? 6 : 9)) return;
         if (elen == 1 && entry[0] == '0') elen = 0;
+        else if (elen == 2 && entry[0] == '-' && entry[1] == '0') elen = 1;
         entry[elen++] = (char)k;
         parse();
     } else if (k == '.') {
         if (has_dot()) return;
         if (!elen) entry[elen++] = '0';
+        else if (elen == 1 && entry[0] == '-') entry[elen++] = '0';
         entry[elen++] = '.';
         parse();
-    } else if (k == '<') { if (elen) { elen--; parse(); } }
+    } else if (k == '<') {
+        if (elen) {
+            elen--;
+            if (elen == 1 && entry[0] == '-') elen = 0;
+            parse();
+        }
+    }
     else if (k == '~') {
         if (elen) {
             if (entry[0] == '-') { for (int i = 1; i < elen; i++) entry[i - 1] = entry[i]; elen--; }

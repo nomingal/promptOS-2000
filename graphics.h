@@ -11,7 +11,8 @@ enum {
     ICON_NOTEPAD = 1,
     ICON_SYSTEM = 2,
     ICON_RESTART = 3,
-    ICON_SHUTDOWN = 4
+    ICON_SHUTDOWN = 4,
+    ICON_EXPLORER = 8
 };
 
 void gfx_init(uint64_t addr, uint32_t pitch, uint32_t width, uint32_t height);
@@ -35,6 +36,7 @@ void draw_icon_16(int x, int y, int icon_id);
 void draw_tray_speaker(int x, int y);
 void draw_window_frame(int x, int y, int w, int h, const char* title, int icon_id, int active,
                        int min_pressed, int min_hovered, int close_pressed, int close_hovered, int has_menubar);
-void draw_cursor(int x, int y);
+enum { CURSOR_ARROW, CURSOR_SIZE_WE, CURSOR_SIZE_NS, CURSOR_SIZE_NWSE, CURSOR_SIZE_NESW };
+void draw_cursor(int x, int y, int shape);
 
 #endif

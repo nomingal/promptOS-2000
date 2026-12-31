@@ -10,6 +10,7 @@ static volatile int q_head = 0;
 static volatile int q_tail = 0;
 static int shift_pressed = 0;
 static int ctrl_pressed = 0;
+static int caps_lock = 0;
 
 static const char scancode_lower[128] = {
     0, 27, '1','2','3','4','5','6','7','8','9','0','-','=','\b',
@@ -74,20 +75,49 @@ static void keyboard_callback(registers_t* regs) {
         shift_pressed = 0;
         return;
     }
+    if (scancode == 0x3A) {
+        caps_lock = !caps_lock;
+        return;
+    }
 
     if (scancode & 0x80) return;
 
-    int key = shift_pressed ? scancode_upper[scancode] : scancode_lower[scancode];
-    switch (scancode) {
-        case 0x4B: key = KEY_LEFT; break;
-        case 0x4D: key = KEY_RIGHT; break;
-        case 0x48: key = KEY_UP; break;
-        case 0x50: key = KEY_DOWN; break;
-        case 0x47: key = KEY_HOME; break;
-        case 0x4F: key = KEY_END; break;
-        case 0x53: key = KEY_DEL; break;
-        case 0x3F: key = KEY_F5; break;
+    char lo = scancode_lower[scancode];
+    int is_alpha = (lo >= 'a' && lo <= 'z');
+    int use_upper = is_alpha ? (shift_pressed ^ caps_lock) : shift_pressed;
+    int key = use_upper ? scancode_upper[scancode] : lo;
+
+    if (ext) {
+        switch (scancode) {
+            case 0x35: key = '/'; break;
+            case 0x4B: key = KEY_LEFT; break;
+            case 0x4D: key = KEY_RIGHT; break;
+            case 0x48: key = KEY_UP; break;
+            case 0x50: key = KEY_DOWN; break;
+            case 0x47: key = KEY_HOME; break;
+            case 0x4F: key = KEY_END; break;
+            case 0x53: key = KEY_DEL; break;
+        }
+    } else {
+        switch (scancode) {
+            case 0x3F: key = KEY_F5; break;
+            case 0x40: key = KEY_F6; break;
+            case 0x47: key = '7'; break;
+            case 0x48: key = '8'; break;
+            case 0x49: key = '9'; break;
+            case 0x4A: key = '-'; break;
+            case 0x4B: key = '4'; break;
+            case 0x4C: key = '5'; break;
+            case 0x4D: key = '6'; break;
+            case 0x4E: key = '+'; break;
+            case 0x4F: key = '1'; break;
+            case 0x50: key = '2'; break;
+            case 0x51: key = '3'; break;
+            case 0x52: key = '0'; break;
+            case 0x53: key = '.'; break;
+        }
     }
+
     if (key) keyboard_push_key(key | (shift_pressed ? KEY_SHIFT : 0) | (ctrl_pressed ? KEY_CTRL : 0));
 }
 

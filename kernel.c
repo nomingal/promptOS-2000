@@ -8,7 +8,10 @@
 #include "notepad.h"
 #include "calc.h"
 #include "desktop.h"
+#include "explorer.h"
 #include "ports.h"
+#include "version.h"
+#include "fs/blockdev.h"
 
 typedef struct {
     uint32_t flags;
@@ -36,8 +39,8 @@ typedef struct {
     uint32_t framebuffer_pitch;
     uint32_t framebuffer_width;
     uint32_t framebuffer_height;
-    uint8_t  framebuffer_bpp;
-    uint8_t  framebuffer_type;
+    uint8_t framebuffer_bpp;
+    uint8_t framebuffer_type;
 } __attribute__((packed)) multiboot_info_t;
 
 typedef struct {
@@ -50,9 +53,9 @@ typedef struct {
     int maximized, rx, ry, rw, rh;
 } window_t;
 
-#define MAX_WINDOWS 3
+#define MAX_WINDOWS 4
 static window_t windows[MAX_WINDOWS];
-static int z_order[MAX_WINDOWS] = {2, 0, 1};
+static int z_order[MAX_WINDOWS] = {2, 0, 1, 3};
 
 static int dragging_win = -1;
 static int drag_offset_x = 0;
@@ -64,6 +67,14 @@ static int pressed_close_win = -1;
 static int pressed_min_win = -1;
 static int pressed_ok = 0;
 static int pressed_max_win = -1;
+
+/* Taskbar & Window System Context Menu state (Windows 2000 right-click menu) */
+static int tb_menu_win = -1;
+static int tb_menu_x = 0;
+static int tb_menu_y = 0;
+static int tb_menu_sel = -1;
+static int kbd_move_win = -1;
+static int kbd_size_win = -1;
 
 static int point_in_ok_btn(int wx, int wy, int ww, int wh, int px, int py) {
     return px >= wx + ww - 87 && px < wx + ww - 12 && py >= wy + wh - 34 && py < wy + wh - 11;
@@ -148,6 +159,18 @@ static int point_in_min_btn(const window_t* win, int px, int py) {
     return (px >= bx && px <= bx + 16 && py >= by && py <= by + 14);
 }
 
+/* which borders of the window are under (px, py): 1 left, 2 right, 4 top, 8 bottom */
+static int resize_edges(const window_t* w, int px, int py) {
+    if (w->id == 2 || w->maximized || py >= (int)screen_h - 28) return 0;
+    if (px < w->x || px > w->x + w->w || py < w->y || py > w->y + w->h) return 0;
+    int edge = 0;
+    if (px < w->x + 5) edge |= 1;
+    if (px >= w->x + w->w - 5) edge |= 2;
+    if (py < w->y + 5) edge |= 4;
+    if (py >= w->y + w->h - 5) edge |= 8;
+    return edge;
+}
+
 static void render_desktop(void);
 static int anim_on, anim_x, anim_y, anim_w, anim_h;
 
@@ -178,7 +201,7 @@ static void set_minimized(int id, int min) {
 
 static uint32_t last_click;
 static int last_target = -1;
-static int desk_focus;       /* keys go to the desktop */
+static int desk_focus; /* keys go to the desktop */
 static int rs_win = -1, rs_edge, rs_mx, rs_my, rs_x, rs_y, rs_w, rs_h;
 
 static void open_window(int id) {
@@ -187,6 +210,17 @@ static void open_window(int id) {
     windows[id].minimized = 0;
     bring_to_front(id);
 }
+
+static void close_window_request(int wid) {
+    if (wid < 0 || wid >= MAX_WINDOWS) return;
+    if (wid == 1 && !notepad_request_close()) {
+        open_window(1);
+        return;
+    }
+    windows[wid].visible = 0;
+    windows[wid].minimized = 0;
+}
+
 static void toggle_maximize(window_t* w) {
     if (w->id == 2) return;
     if (w->maximized) { w->x = w->rx; w->y = w->ry; w->w = w->rw; w->h = w->rh; }
@@ -197,6 +231,7 @@ static void toggle_maximize(window_t* w) {
     w->maximized = !w->maximized;
     notepad_close_menu();
 }
+
 static int double_click(int target) {
     int hit = target == last_target && timer_get_ticks() - last_click < 40;
     last_target = hit ? -1 : target;
@@ -208,6 +243,7 @@ static int point_in_max_btn(const window_t* w, int px, int py) {
     int bx = w->x + w->w - 39, by = w->y + 5;
     return px >= bx && px < bx + 16 && py >= by && py < by + 14;
 }
+
 static void draw_max_button(const window_t* w) {
     int down = pressed_max_win == w->id && point_in_max_btn(w, mouse_x, mouse_y);
     int x = w->x + w->w - 39, y = w->y + 5;
@@ -226,13 +262,220 @@ static void draw_max_button(const window_t* w) {
     }
 }
 
+/* Taskbar & Window System Menu helpers (Restore, Move, Size, Minimize, Maximize, Close) */
+#define TB_MENU_W 136
+#define TB_MENU_ITEMS 7
+#define TB_MENU_H (TB_MENU_ITEMS * 18 + 6)
+
+static int tb_menu_item_enabled(int win_id, int item) {
+    if (win_id < 0 || win_id >= MAX_WINDOWS || !windows[win_id].visible) return 0;
+    const window_t* w = &windows[win_id];
+    switch (item) {
+        case 0: /* Restore */
+            return w->minimized || w->maximized;
+        case 1: /* Move */
+            return !w->minimized && !w->maximized;
+        case 2: /* Size */
+            return !w->minimized && !w->maximized && w->id != 2;
+        case 3: /* Minimize */
+            return !w->minimized;
+        case 4: /* Maximize */
+            return !w->maximized && w->id != 2;
+        case 5: /* Separator */
+            return 0;
+        case 6: /* Close */
+            return 1;
+    }
+    return 0;
+}
+
+static void open_tb_context_menu(int win_id, int mx, int my, int above_taskbar) {
+    tb_menu_win = win_id;
+    tb_menu_sel = -1;
+    tb_menu_x = mx;
+    if (tb_menu_x + TB_MENU_W > (int)screen_w - 2) tb_menu_x = (int)screen_w - TB_MENU_W - 2;
+    if (tb_menu_x < 2) tb_menu_x = 2;
+
+    if (above_taskbar) {
+        tb_menu_y = (int)screen_h - 28 - TB_MENU_H;
+    } else {
+        tb_menu_y = my;
+        if (tb_menu_y + TB_MENU_H > (int)screen_h - 28) tb_menu_y = (int)screen_h - 28 - TB_MENU_H;
+    }
+    if (tb_menu_y < 2) tb_menu_y = 2;
+}
+
+static void execute_tb_menu_item(int win_id, int item) {
+    if (!tb_menu_item_enabled(win_id, item)) return;
+    window_t* w = &windows[win_id];
+    desk_focus = 0;
+    if (item == 0) { /* Restore */
+        if (w->minimized) set_minimized(win_id, 0);
+        else if (w->maximized) toggle_maximize(w);
+        bring_to_front(win_id);
+    } else if (item == 1) { /* Move */
+        bring_to_front(win_id);
+        kbd_move_win = win_id;
+        kbd_size_win = -1;
+    } else if (item == 2) { /* Size */
+        bring_to_front(win_id);
+        kbd_size_win = win_id;
+        kbd_move_win = -1;
+    } else if (item == 3) { /* Minimize */
+        set_minimized(win_id, 1);
+    } else if (item == 4) { /* Maximize */
+        if (w->minimized) set_minimized(win_id, 0);
+        if (!w->maximized) toggle_maximize(w);
+        bring_to_front(win_id);
+    } else if (item == 6) { /* Close */
+        close_window_request(win_id);
+    }
+}
+
+static void draw_tb_menu_glyph(int x, int y, int item, uint32_t col) {
+    if (item == 0) { /* Restore overlapping rectangles */
+        draw_rect(x + 3, y + 1, 6, 2, col);
+        draw_rect(x + 3, y + 1, 1, 5, col);
+        draw_rect(x + 8, y + 1, 1, 5, col);
+        draw_rect(x + 1, y + 4, 6, 2, col);
+        draw_rect(x + 1, y + 4, 1, 5, col);
+        draw_rect(x + 6, y + 4, 1, 5, col);
+        draw_rect(x + 1, y + 8, 6, 1, col);
+    } else if (item == 3) { /* Minimize bar */
+        draw_rect(x + 2, y + 7, 6, 2, col);
+    } else if (item == 4) { /* Maximize square */
+        draw_rect(x + 1, y + 1, 8, 2, col);
+        draw_rect(x + 1, y + 1, 1, 8, col);
+        draw_rect(x + 8, y + 1, 1, 8, col);
+        draw_rect(x + 1, y + 8, 8, 1, col);
+    } else if (item == 6) { /* Close X */
+        for (int i = 0; i < 6; i++) {
+            draw_rect(x + 2 + i, y + 2 + i, 2, 1, col);
+            draw_rect(x + 7 - i, y + 2 + i, 2, 1, col);
+        }
+    }
+}
+
+static void draw_tb_context_menu(void) {
+    if (tb_menu_win < 0) return;
+    static const char* labels[TB_MENU_ITEMS] = {
+        "Restore", "Move", "Size", "Minimize", "Maximize", "-", "Close"
+    };
+    static const int ul_idx[TB_MENU_ITEMS] = { 0, 0, 0, 2, 2, -1, 0 };
+
+    draw_3d_box(tb_menu_x, tb_menu_y, TB_MENU_W, TB_MENU_H, 0xD4D0C8, 0);
+
+    for (int i = 0; i < TB_MENU_ITEMS; i++) {
+        int iy = tb_menu_y + 3 + i * 18;
+        if (i == 5) {
+            draw_rect(tb_menu_x + 3, iy + 8, TB_MENU_W - 6, 1, 0x808080);
+            draw_rect(tb_menu_x + 3, iy + 9, TB_MENU_W - 6, 1, 0xFFFFFF);
+            continue;
+        }
+        int on = tb_menu_item_enabled(tb_menu_win, i);
+        int mouse_hov = (mouse_x >= tb_menu_x && mouse_x < tb_menu_x + TB_MENU_W &&
+                         mouse_y >= iy && mouse_y < iy + 18);
+        if (mouse_hov) tb_menu_sel = i;
+        int hov = on && (mouse_hov || tb_menu_sel == i);
+
+        if (hov) draw_rect(tb_menu_x + 3, iy, TB_MENU_W - 6, 18, 0x0A246A);
+        uint32_t col = !on ? 0x808080 : (hov ? 0xFFFFFF : 0x000000);
+
+        if (!on) draw_tb_menu_glyph(tb_menu_x + 7, iy + 5, i, 0xFFFFFF);
+        draw_tb_menu_glyph(tb_menu_x + 6, iy + 4, i, col);
+
+        int is_def = (i == 0 && windows[tb_menu_win].minimized);
+        int tx = tb_menu_x + 20;
+        if (!on) draw_string(tx + 1, iy + 3, labels[i], 0xFFFFFF);
+        if (is_def) draw_string_bold(tx, iy + 2, labels[i], col);
+        else draw_string(tx, iy + 2, labels[i], col);
+
+        if (ul_idx[i] >= 0) {
+            int ux = tx;
+            for (int c = 0; c < ul_idx[i]; c++) {
+                char s[2] = { labels[i][c], 0 };
+                ux += measure_string(s);
+            }
+            char uc[2] = { labels[i][ul_idx[i]], 0 };
+            int uw = measure_string(uc);
+            if (!on) draw_rect(ux + 1, iy + 14, uw > 1 ? uw - 1 : 1, 1, 0xFFFFFF);
+            draw_rect(ux, iy + 13, uw > 1 ? uw - 1 : 1, 1, col);
+        }
+
+        if (i == 6) {
+            const char* sc = "Alt+F4";
+            int sw = measure_string(sc);
+            draw_string(tb_menu_x + TB_MENU_W - 8 - sw, iy + 2, sc, col);
+        }
+    }
+}
+
 static void process_input(void) {
+    windows[1].title = notepad_window_title();
+    if (notepad_poll_exit()) {
+        windows[1].visible = 0;
+        windows[1].minimized = 0;
+        ui_dirty = 1;
+    }
+
     int key;
     while ((key = keyboard_pop_key()) != 0) {
-        if ((key & 0xFFF) == KEY_META || key == (KEY_CTRL | 27) ||
-            (start_menu_open && (key & 0xFFF) == 27)) {
-            start_menu_open = (key & 0xFFF) == 27 && !(key & KEY_CTRL) ? 0 : !start_menu_open;
+        int k = key & 0xFFF;
+
+        /* Keyboard Move / Size mode triggered from Taskbar or Window context menu */
+        if (kbd_move_win >= 0) {
+            window_t* w = &windows[kbd_move_win];
+            int step = (key & KEY_CTRL) ? 1 : 8;
+            if (k == KEY_LEFT) w->x -= step;
+            else if (k == KEY_RIGHT) w->x += step;
+            else if (k == KEY_UP) { w->y -= step; if (w->y < 0) w->y = 0; }
+            else if (k == KEY_DOWN) { w->y += step; if (w->y > (int)screen_h - 50) w->y = (int)screen_h - 50; }
+            else if (k == '\n' || k == 27) kbd_move_win = -1;
+            ui_dirty = 1;
+            continue;
+        }
+        if (kbd_size_win >= 0) {
+            window_t* w = &windows[kbd_size_win];
+            int minw = (w->id == 0) ? 450 : (w->id == 3 ? 300 : 220);
+            int minh = (w->id == 0) ? 250 : (w->id == 3 ? 250 : 130);
+            int step = (key & KEY_CTRL) ? 1 : 8;
+            if (k == KEY_LEFT && w->w - step >= minw) w->w -= step;
+            else if (k == KEY_RIGHT && w->x + w->w + step <= (int)screen_w) w->w += step;
+            else if (k == KEY_UP && w->h - step >= minh) w->h -= step;
+            else if (k == KEY_DOWN && w->y + w->h + step <= (int)screen_h - 28) w->h += step;
+            else if (k == '\n' || k == 27) kbd_size_win = -1;
+            ui_dirty = 1;
+            continue;
+        }
+
+        /* Keyboard navigation inside Taskbar right-click menu */
+        if (tb_menu_win >= 0) {
+            if (k == 27) {
+                tb_menu_win = -1;
+            } else if (k == KEY_DOWN) {
+                for (int step = 1; step <= TB_MENU_ITEMS; step++) {
+                    int idx = (tb_menu_sel + step + TB_MENU_ITEMS) % TB_MENU_ITEMS;
+                    if (tb_menu_item_enabled(tb_menu_win, idx)) { tb_menu_sel = idx; break; }
+                }
+            } else if (k == KEY_UP) {
+                for (int step = 1; step <= TB_MENU_ITEMS; step++) {
+                    int idx = (tb_menu_sel - step + TB_MENU_ITEMS) % TB_MENU_ITEMS;
+                    if (tb_menu_item_enabled(tb_menu_win, idx)) { tb_menu_sel = idx; break; }
+                }
+            } else if (k == '\n' && tb_menu_sel >= 0) {
+                int wid = tb_menu_win, it = tb_menu_sel;
+                tb_menu_win = -1;
+                execute_tb_menu_item(wid, it);
+            }
+            ui_dirty = 1;
+            continue;
+        }
+
+        if (k == KEY_META || key == (KEY_CTRL | 27) ||
+            (start_menu_open && k == 27)) {
+            start_menu_open = (k == 27 && !(key & KEY_CTRL)) ? 0 : !start_menu_open;
             desk_menu_visible = 0;
+            tb_menu_win = -1;
             notepad_close_menu();
             ui_dirty = 1;
             continue;
@@ -242,7 +485,8 @@ static void process_input(void) {
             if (id >= 0) open_window(id);
         }
         else if (get_top_visible_window() == 1) notepad_key(key);
-        else if (get_top_visible_window() == 2) calc_key(key & 0xFFF);
+        else if (get_top_visible_window() == 2) calc_key(k);
+        else if (get_top_visible_window() == 3) explorer_key(key);
         ui_dirty = 1;
     }
 
@@ -255,22 +499,71 @@ static void process_input(void) {
     int tb_y = (int)screen_h - 28;
 
     if (right_pressed) {
-        int on_window = mouse_y >= (int)screen_h - 28;
-        for (int i = 0; i < MAX_WINDOWS; i++) {
-            window_t* w = &windows[i];
-            if (w->visible && !w->minimized && mouse_x >= w->x && mouse_x < w->x + w->w &&
-                mouse_y >= w->y && mouse_y < w->y + w->h) on_window = 1;
-        }
         desk_menu_visible = 0;
-        if (!on_window) { desk_menu_open(mouse_x, mouse_y); desk_focus = 1; }
         start_menu_open = 0;
-        notepad_close_menu();
+        tb_menu_win = -1;
+        kbd_move_win = -1;
+        kbd_size_win = -1;
+
+        /* 1. Right-click on a program button in the Taskbar */
+        if (mouse_y >= tb_y) {
+            notepad_close_menu();
+            int btn_x = 68;
+            for (int i = 0; i < MAX_WINDOWS; i++) {
+                if (!windows[i].visible) continue;
+                if (mouse_x >= btn_x && mouse_x <= btn_x + 150 &&
+                    mouse_y >= tb_y + 4 && mouse_y <= tb_y + 26) {
+                    open_tb_context_menu(i, mouse_x, mouse_y, 1);
+                    break;
+                }
+                btn_x += 154;
+            }
+            ui_dirty = 1;
+            return;
+        }
+
+        /* 2. Right-click on an open window (titlebar -> system menu; Notepad body -> Edit menu) */
+        int on_window = 0;
+        for (int i = MAX_WINDOWS - 1; i >= 0; i--) {
+            int id = z_order[i];
+            window_t* w = &windows[id];
+            if (!w->visible || w->minimized) continue;
+            if (mouse_x >= w->x && mouse_x < w->x + w->w &&
+                mouse_y >= w->y && mouse_y < w->y + w->h) {
+                on_window = 1;
+                bring_to_front(id);
+                desk_focus = 0;
+                if (mouse_y >= w->y + 3 && mouse_y <= w->y + 21) {
+                    notepad_close_menu();
+                    open_tb_context_menu(id, mouse_x, mouse_y, 0);
+                } else if (id == 1) {
+                    notepad_right_click(w->x, w->y, w->w, w->h, mouse_x, mouse_y);
+                } else {
+                    notepad_close_menu();
+                }
+                break;
+            }
+        }
+
+        /* 3. Right-click on the Desktop */
+        if (!on_window) {
+            notepad_close_menu();
+            desk_menu_open(mouse_x, mouse_y);
+            desk_focus = 1;
+        }
         ui_dirty = 1;
     }
 
     if (left_just_released) {
         dragging_win = -1;
         notepad_release();
+        if (get_top_visible_window() == 3) {
+            window_t* e = &windows[3];
+            int r = explorer_release(e->x, e->y, e->w, e->h, mouse_x, mouse_y);
+            if (r == 1) e->visible = 0;
+            if (r == 2) { windows[0].visible = 1; windows[0].minimized = 0; bring_to_front(0); }
+            ui_dirty = 1;
+        }
         desk_release();
         rs_win = -1;
         ui_dirty = 1;
@@ -300,8 +593,7 @@ static void process_input(void) {
             pressed_close_win = -1;
             if (windows[wid].visible && !windows[wid].minimized &&
                 point_in_close_btn(&windows[wid], mouse_x, mouse_y)) {
-                windows[wid].visible = 0;
-                windows[wid].minimized = 0;
+                close_window_request(wid);
             }
             ui_dirty = 1;
         }
@@ -319,7 +611,7 @@ static void process_input(void) {
 
     if (rs_win != -1 && left_down) {
         window_t* w = &windows[rs_win];
-        int minw = rs_win == 0 ? 450 : 220, minh = rs_win == 0 ? 250 : 130;
+        int minw = rs_win == 0 ? 450 : (rs_win == 3 ? 300 : 220), minh = rs_win == 0 ? 250 : (rs_win == 3 ? 250 : 130);
         int dx = mouse_x - rs_mx, dy = mouse_y - rs_my;
         if (rs_edge & 2) w->w = rs_w + dx < minw ? minw : rs_w + dx;
         if (rs_edge & 1) { w->w = rs_w - dx < minw ? minw : rs_w - dx; w->x = rs_x + rs_w - w->w; }
@@ -347,6 +639,22 @@ static void process_input(void) {
     if (left_down && !left_just_pressed) { notepad_drag(mouse_x, mouse_y); desk_drag(mouse_x, mouse_y); }
     if (!left_just_pressed) return;
 
+    kbd_move_win = -1;
+    kbd_size_win = -1;
+
+    /* Click inside open Taskbar / Window System Context Menu */
+    if (tb_menu_win >= 0) {
+        int wid = tb_menu_win;
+        tb_menu_win = -1;
+        if (mouse_x >= tb_menu_x && mouse_x < tb_menu_x + TB_MENU_W &&
+            mouse_y >= tb_menu_y + 3 && mouse_y < tb_menu_y + 3 + TB_MENU_ITEMS * 18) {
+            int it = (mouse_y - tb_menu_y - 3) / 18;
+            execute_tb_menu_item(wid, it);
+        }
+        ui_dirty = 1;
+        return;
+    }
+
     if (desk_menu_visible) {
         int id = desk_menu_click(mouse_x, mouse_y);
         if (id >= 0) open_window(id);
@@ -363,13 +671,23 @@ static void process_input(void) {
 
     // Click inside open Start Menu
     if (start_menu_open) {
-        int sm_x = 2, sm_w = 180, sm_h = 152, sm_y = tb_y - sm_h;
+        int sm_x = 2, sm_w = 180, sm_h = 180, sm_y = tb_y - sm_h;
         if (mouse_x >= sm_x && mouse_x <= sm_x + sm_w && mouse_y >= sm_y && mouse_y <= sm_y + sm_h) {
-            int rel = mouse_y - sm_y - 4;
-            if (rel >= 0 && rel < 84) open_window(rel < 28 ? 1 : rel < 56 ? 2 : 0);
-            else if (rel >= 88 && rel < 116) outb(0x64, 0xFE);
-            else if (rel >= 116 && rel < 144) system_shutdown();
-            start_menu_open = 0;
+            int item_y[6] = { sm_y + 4, sm_y + 32, sm_y + 60, sm_y + 88, sm_y + 120, sm_y + 148 };
+            if (mouse_x >= sm_x + 25 && mouse_x <= sm_x + sm_w - 4) {
+                for (int i = 0; i < 6; i++) {
+                    if (mouse_y >= item_y[i] && mouse_y < item_y[i] + 26) {
+                        start_menu_open = 0;
+                        if (i == 0) open_window(1);
+                        else if (i == 1) open_window(2);
+                        else if (i == 2) open_window(0);
+                        else if (i == 3) open_window(3);
+                        else if (i == 4) outb(0x64, 0xFE);
+                        else if (i == 5) system_shutdown();
+                        break;
+                    }
+                }
+            }
             ui_dirty = 1;
             return;
         }
@@ -377,7 +695,7 @@ static void process_input(void) {
         ui_dirty = 1;
     }
 
-    /* Notepad's open menu sits above everything */
+    /* Notepad's open menu or dialog sits above everything */
     if (get_top_visible_window() == 1 && mouse_y < tb_y) {
         window_t* np = &windows[1];
         int r = notepad_click(np->x, np->y, np->w, np->h, mouse_x, mouse_y);
@@ -421,13 +739,7 @@ static void process_input(void) {
             bring_to_front(id);
             desk_focus = 0;
 
-            int edge = 0;
-            if (id != 2 && !win->maximized) {
-                if (mouse_x < win->x + 5) edge |= 1;
-                if (mouse_x >= win->x + win->w - 5) edge |= 2;
-                if (mouse_y < win->y + 5) edge |= 4;
-                if (mouse_y >= win->y + win->h - 5) edge |= 8;
-            }
+            int edge = resize_edges(win, mouse_x, mouse_y);
             if (edge) {
                 rs_win = id; rs_edge = edge;
                 rs_mx = mouse_x; rs_my = mouse_y;
@@ -460,10 +772,17 @@ static void process_input(void) {
                 return;
             }
             if (id == 2) calc_click(win->x, win->y, mouse_x, mouse_y);
+            if (id == 3) explorer_click(win->x, win->y, win->w, win->h, mouse_x, mouse_y);
             if (mouse_y >= win->y + 3 && mouse_y <= win->y + 21) {
+                /* Left-clicking the 16x16 window titlebar icon opens the system menu */
+                if (mouse_x >= win->x + 5 && mouse_x <= win->x + 21) {
+                    open_tb_context_menu(id, win->x + 4, win->y + 22, 0);
+                    ui_dirty = 1;
+                    return;
+                }
                 if (double_click(id)) toggle_maximize(win);
                 if (!win->maximized)
-                dragging_win = id;
+                    dragging_win = id;
                 drag_offset_x = mouse_x - win->x;
                 drag_offset_y = mouse_y - win->y;
             }
@@ -490,7 +809,7 @@ static void cpu_name(char* out) {
         __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(0));
         if (brand)
             for (int j = 0; j < 16; j++) out[i * 16 + j] = ((char*)r)[j];
-        else {                       /* vendor string: EBX, EDX, ECX */
+        else { /* vendor string: EBX, EDX, ECX */
             uint32_t v[3] = {r[1], r[3], r[2]};
             for (int j = 0; j < 12; j++) out[j] = ((char*)v)[j];
         }
@@ -509,7 +828,7 @@ static void render_window_content(window_t* win, int active, const rtc_time_t* n
         draw_gradient_bar(x, y, w, 40, 0x0A246A, 0xA6CAF0);
         draw_icon_scaled(x + 10, y + 4, ICON_ABOUT, 2);
         draw_string_bold(x + 52, y + 7, "promptOS 2000", 0xFFFFFF);
-        draw_string(x + 52, y + 22, "Version 2 (built " __DATE__ ")", 0xFFFFFF);
+        draw_string(x + 52, y + 22, "Version " OS_VERSION " (built " __DATE__ ")", 0xFFFFFF);
 
         char cpu[49], line[64];
         cpu_name(cpu);
@@ -544,7 +863,26 @@ static void render_window_content(window_t* win, int active, const rtc_time_t* n
         notepad_draw(win->x, win->y, win->w, win->h, active && !((timer_get_ticks() / 53) & 1));
     } else if (win->id == 2) {
         calc_draw(win->x, win->y);
+    } else if (win->id == 3) {
+        explorer_draw(win->x, win->y, win->w, win->h, mouse_x, mouse_y);
     }
+}
+
+static int cursor_shape(void) {
+    int edge = 0;
+    if (rs_win != -1) edge = rs_edge; /* keep the shape while resizing */
+    else if (!(mouse_buttons & 1) && !desk_menu_visible && !notepad_menu_open() && tb_menu_win < 0 &&
+             !(start_menu_open && mouse_x <= 182 && mouse_y >= (int)screen_h - 180)) {
+        for (int i = MAX_WINDOWS - 1; i >= 0; i--) { /* topmost window only */
+            const window_t* w = &windows[z_order[i]];
+            if (!w->visible || w->minimized || mouse_x < w->x || mouse_x > w->x + w->w ||
+                mouse_y < w->y || mouse_y > w->y + w->h) continue;
+            edge = resize_edges(w, mouse_x, mouse_y);
+            break;
+        }
+    }
+    if ((edge & 3) && (edge & 12)) return edge == 5 || edge == 10 ? CURSOR_SIZE_NWSE : CURSOR_SIZE_NESW;
+    return edge & 3 ? CURSOR_SIZE_WE : edge ? CURSOR_SIZE_NS : CURSOR_ARROW;
 }
 
 static void render_desktop(void) {
@@ -640,34 +978,25 @@ static void render_desktop(void) {
 
     // 7. Start Menu Popup (Windows 2000 classic style)
     if (start_menu_open) {
-        int sm_x = 2, sm_w = 180, sm_h = 152, sm_y = tb_y - sm_h;
+        int sm_x = 2, sm_w = 180, sm_h = 180, sm_y = tb_y - sm_h;
         draw_3d_box(sm_x, sm_y, sm_w, sm_h, 0xD4D0C8, 0);
 
-        // Windows 2000 vertical side banner ("Windows" bold white + "2000" light silver)
         draw_gradient_bar_v(sm_x + 3, sm_y + 3, 21, sm_h - 6, 0x0A246A, 0x000080);
         int h_part = draw_string_vertical(sm_x + 7, sm_y + sm_h - 10, "promptOS ", 0xFFFFFF, 1);
-        draw_string_vertical(sm_x + 7, sm_y + sm_h - 10 - h_part, "2000", 0xD4D0C8, 0);
+        h_part += draw_string_vertical(sm_x + 7, sm_y + sm_h - 10 - h_part, "2000", 0xD4D0C8, 0);
+        draw_string_vertical(sm_x + 7, sm_y + sm_h - 10 - h_part, " v" OS_VERSION, 0xD4D0C8, 0);
 
-        const char* items[5] = {
-            "Notepad",
-            "Calculator",
-            "About promptOS 2000",
-            "Restart",
-            "Shut Down..."
+        const char* items[6] = {
+            "Notepad", "Calculator", "About promptOS 2000",
+            "File Explorer", "Restart", "Shut Down..."
         };
-        int item_icons[5] = {
-            ICON_NOTEPAD,
-            7,
-            ICON_ABOUT,
-            ICON_RESTART,
-            ICON_SHUTDOWN
-        };
-        int item_y[5] = { sm_y + 4, sm_y + 32, sm_y + 60, sm_y + 92, sm_y + 120 };
+        int item_icons[6] = { ICON_NOTEPAD, 7, ICON_ABOUT, ICON_EXPLORER, ICON_RESTART, ICON_SHUTDOWN };
+        int item_y[6] = { sm_y + 4, sm_y + 32, sm_y + 60, sm_y + 88, sm_y + 120, sm_y + 148 };
 
-        draw_rect(sm_x + 27, sm_y + 89, sm_w - 31, 1, 0x808080);
-        draw_rect(sm_x + 27, sm_y + 90, sm_w - 31, 1, 0xFFFFFF);
+        draw_rect(sm_x + 27, sm_y + 117, sm_w - 31, 1, 0x808080);
+        draw_rect(sm_x + 27, sm_y + 118, sm_w - 31, 1, 0xFFFFFF);
 
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < 6; i++) {
             int hovered = (mouse_x >= sm_x + 25 && mouse_x <= sm_x + sm_w - 4 &&
                            mouse_y >= item_y[i] && mouse_y < item_y[i] + 26);
             if (hovered) {
@@ -682,6 +1011,7 @@ static void render_desktop(void) {
     }
 
     desk_menu_draw(mouse_x, mouse_y);
+    draw_tb_context_menu();
 
     if (anim_on) {
         draw_rect(anim_x, anim_y, anim_w, 2, 0x000000);
@@ -691,7 +1021,7 @@ static void render_desktop(void) {
     }
 
     // 8. Cursor on top of everything
-    draw_cursor(mouse_x, mouse_y);
+    draw_cursor(mouse_x, mouse_y, cursor_shape());
     gfx_flip();
 }
 
@@ -703,15 +1033,19 @@ void kmain(multiboot_info_t* mbi) {
 
     total_ram_mb = (mbi->mem_upper / 1024) + 1;
 
-    windows[0] = (window_t){0, ICON_ABOUT,   "About promptOS 2000",    110, 90,  450, 250, 1, 0, 0, 0, 0, 0, 0};
-    windows[1] = (window_t){1, ICON_NOTEPAD, "Untitled - Notepad", 240, 220, 450, 260, 0, 0, 0, 0, 0, 0, 0};
-
+    windows[0] = (window_t){0, ICON_ABOUT, "About promptOS 2000", 110, 90, 450, 250, 1, 0, 0, 0, 0, 0, 0};
+    windows[1] = (window_t){1, ICON_NOTEPAD, notepad_window_title(), 240, 220, 450, 260, 0, 0, 0, 0, 0, 0, 0};
     windows[2] = (window_t){2, 7, "Calculator", 720, 340, 200, 186, 0, 0, 0, 0, 0, 0, 0};
+    windows[3] = (window_t){3, ICON_EXPLORER, "File Explorer", 300, 100, 520, 360, 0, 0, 0, 0, 0, 0, 0};
 
     calc_init();
     timer_init(100);
     keyboard_init();
     mouse_init();
+    extern uint8_t bios_boot_drive;
+    if (((uint32_t*)mbi)[0] & 2) bios_boot_drive = ((uint32_t*)mbi)[3] >> 24;
+    storage_init(); /* Detect ATA disks and scan their MBR partition tables. */
+    explorer_init();
 
     __asm__ volatile("sti");
 
