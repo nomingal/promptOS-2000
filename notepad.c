@@ -138,13 +138,11 @@ static const menu_item_t menu_items[5][14] = {
     { /* View (1 item) */
         { "Status Bar",    "",       0 }
     },
-    { /* Help (3 items) */
-        { "Help Topics",   "",       0 },
-        { "-",             "",      -1 },
-        { "About Notepad", "",       0 }
+    { /* Help (1 item) */
+        { "Help Topics",   "",       0 }
     }
 };
-static const int menu_counts[5] = { 9, 14, 2, 1, 3 };
+static const int menu_counts[5] = { 9, 14, 2, 1, 1 };
 
 /* Context menu items (right-click inside edit area) */
 static const menu_item_t ctx_items[8] = {
@@ -745,7 +743,6 @@ static int run_menu_cmd(int m, int i) {
         }
     } else if (m == 4) { /* Help */
         if (i == 0) active_dlg = DLG_HELP;
-        else if (i == 2) active_dlg = DLG_ABOUT;
     }
     return NP_USED;
 }

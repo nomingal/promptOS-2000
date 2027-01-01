@@ -78,16 +78,39 @@ static void mouse_callback(registers_t* regs) {
     }
 }
 
+uint8_t ps2_status, ps2_config, ps2_ack;   /* shown by the on-screen diagnostic */
+
+/* UEFI firmware may leave the keyboard port off or not scanning */
+static void ps2_keyboard_enable(void) {
+    ps2_status = inb(0x64);
+    if (ps2_status == 0xFF) return;                  /* no i8042 controller */
+    mouse_wait_write(); outb(0x64, 0xAD);            /* both ports off while configuring */
+    mouse_wait_write(); outb(0x64, 0xA7);
+    for (int n = 0; n < 64 && (inb(0x64) & 1); n++) inb(0x60);
+    mouse_wait_write(); outb(0x64, 0x20);
+    mouse_wait_read();  ps2_config = inb(0x60);
+    ps2_config = (ps2_config & ~0x30) | 0x41;        /* clocks on, translation on */
+    mouse_wait_write(); outb(0x64, 0x60);
+    mouse_wait_write(); outb(0x60, ps2_config);
+    mouse_wait_write(); outb(0x64, 0xAE);
+    mouse_wait_write(); outb(0x60, 0xF4);            /* keyboard: start scanning */
+    ps2_ack = mouse_read();                          /* 0xFA = keyboard answered */
+}
+
 void mouse_init(void) {
+    ps2_keyboard_enable();
     mouse_wait_write();
     outb(0x64, 0xA8);
+    mouse_wait_write();
+    outb(0x64, 0xAE);   /* keyboard port */
 
     mouse_wait_write();
     outb(0x64, 0x20);
     mouse_wait_read();
     uint8_t status = inb(0x60);
     status |= 0x02;
-    status &= ~0x20;
+    status &= ~0x30;
+    status |= 0x41;   /* both ports on, keyboard IRQ, scancode set 1 translation */
 
     mouse_wait_write();
     outb(0x64, 0x60);
@@ -100,7 +123,7 @@ void mouse_init(void) {
     mouse_write(0xF4);
     mouse_read();
 
-    while (inb(0x64) & 1) {
+    for (int n = 0; n < 64 && (inb(0x64) & 1); n++) {
         inb(0x60);
     }
 

@@ -8,7 +8,7 @@ ASFLAGS = -f elf32
 CFLAGS = -m32 -ffreestanding -fno-stack-protector -fno-pic -mno-sse -mno-sse2 -mno-mmx -fno-tree-loop-distribute-patterns -fno-builtin -O2 -Wall -Wextra
 LDFLAGS = -m elf_i386 -T linker.ld
 
-C_SOURCES = libc.c kernel.c gdt.c idt.c graphics.c notepad.c calc.c desktop.c mouse.c keyboard.c rtc.c explorer.c fs/storage.c fs/fat32.c drivers/ata.c
+C_SOURCES = libc.c kernel.c gdt.c idt.c graphics.c notepad.c calc.c desktop.c mouse.c keyboard.c rtc.c explorer.c fs/storage.c fs/fat32.c drivers/ata.c usb.c
 OBJS = boot.o bios.o $(C_SOURCES:.c=.o)
 HEADERS = $(wildcard *.h fs/*.h drivers/*.h)
 

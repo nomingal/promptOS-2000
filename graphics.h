@@ -37,6 +37,9 @@ void draw_tray_speaker(int x, int y);
 void draw_window_frame(int x, int y, int w, int h, const char* title, int icon_id, int active,
                        int min_pressed, int min_hovered, int close_pressed, int close_hovered, int has_menubar);
 enum { CURSOR_ARROW, CURSOR_SIZE_WE, CURSOR_SIZE_NS, CURSOR_SIZE_NWSE, CURSOR_SIZE_NESW };
+void gfx_set_backbuffer(uint32_t addr);
+void gfx_set_bpp(uint32_t bpp);
+uint32_t map_mmio(uint64_t phys, int slot);
 void draw_cursor(int x, int y, int shape);
 
 #endif

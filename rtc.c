@@ -102,6 +102,25 @@ void timer_init(uint32_t freq_hz) {
     outb(0x40, (uint8_t)((divisor >> 8) & 0xFF));
 }
 
+/* TSC rate in MHz from CPUID 0x16 (the PIT is often gated on new Intel PCs) */
+static uint32_t tsc_mhz(void) {
+    uint32_t a, b, c, d;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0), "c"(0));
+    if (a < 0x16) return 2000;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x16), "c"(0));
+    return (a & 0xFFFF) ? (a & 0xFFFF) : 2000;
+}
+
 uint32_t timer_get_ticks(void) {
+    extern int polled_mode;
+    if (polled_mode) {
+        static uint32_t per_tick;
+        uint32_t lo, hi, q, r;
+        if (!per_tick) per_tick = tsc_mhz() * 10000; /* 10 ms */
+        __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+        hi %= per_tick;
+        __asm__ volatile("divl %4" : "=a"(q), "=d"(r) : "a"(lo), "d"(hi), "rm"(per_tick));
+        return q;
+    }
     return system_ticks;
 }

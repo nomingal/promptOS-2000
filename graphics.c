@@ -10,9 +10,9 @@ static uint32_t pitch_pixels;
 uint32_t screen_w;
 uint32_t screen_h;
 
-#define MAX_FB_W 1024
-#define MAX_FB_H 768
-static uint32_t backbuffer[MAX_FB_W * MAX_FB_H];
+#define MAX_FB_W 2560
+#define MAX_FB_H 1600
+static uint32_t* backbuffer;   /* set by gfx_set_backbuffer */
 
 // Pixel-exact Windows 2000 96-DPI IDC_ARROW (12x20 from user32.dll)
 // 17px vertical left edge, 12px 45-deg diagonal, 5px right shelf, 2px white tail
@@ -68,9 +68,50 @@ void draw_icon_16(int x, int y, int icon_id) {
 }
 void draw_tray_speaker(int x, int y) { draw_icon(x, y, 6); }
 
+#define FB_WINDOW 0xE0000000u
+static uint64_t pdpt[4] __attribute__((aligned(32)));
+static uint64_t pd[4][512] __attribute__((aligned(4096)));
+
+/* PAE paging: identity map 4 GB and put the framebuffer (often above 4 GB on
+   UEFI laptops) in a window at FB_WINDOW, as write-combining memory */
+static uint32_t map_framebuffer(uint64_t addr, uint32_t bytes) {
+    uint64_t base = addr & ~0x1FFFFFull;
+    uint32_t off = (uint32_t)(addr - base), lo, hi, r;
+    for (uint32_t i = 0; i < 2048; i++) pd[i >> 9][i & 511] = ((uint64_t)i << 21) | 0x83;
+    for (uint32_t i = 0; i < (off + bytes + 0x1FFFFF) >> 21; i++) {
+        uint32_t e = (FB_WINDOW >> 21) + i;
+        pd[e >> 9][e & 511] = (base + ((uint64_t)i << 21)) | 0x8B; /* PWT = PAT entry 1 */
+    }
+    for (int i = 0; i < 4; i++) pdpt[i] = (uint32_t)pd[i] | 1;
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0x277));
+    lo = (lo & ~0xFF00u) | 0x0100;   /* PAT entry 1 = WC */
+    __asm__ volatile("wrmsr" : : "a"(lo), "d"(hi), "c"(0x277));
+    __asm__ volatile("mov %%cr4,%0; or $0x20,%0; mov %0,%%cr4" : "=r"(r));
+    __asm__ volatile("mov %0,%%cr3" : : "r"(pdpt));
+    __asm__ volatile("mov %%cr0,%0; or $0x80000000,%0; mov %0,%%cr0" : "=r"(r) : : "memory");
+    return FB_WINDOW + off;
+}
+
+void gfx_set_backbuffer(uint32_t addr) { backbuffer = (uint32_t*)addr; }
+
+static uint32_t pitch_bytes, fb_bpp = 32;
+/* uncached window for device registers (may be above 4 GB); needs paging on */
+uint32_t map_mmio(uint64_t phys, int slot) {
+    uint32_t virt = 0xD0000000u + slot * 0x800000u;
+    for (int i = 0; i < 4; i++) {
+        uint32_t e = (virt >> 21) + i;
+        pd[e >> 9][e & 511] = ((phys & ~0x1FFFFFull) + ((uint64_t)i << 21)) | 0x9B; /* PCD|PWT */
+    }
+    __asm__ volatile("mov %%cr3,%%eax; mov %%eax,%%cr3" ::: "eax", "memory");
+    return virt + (uint32_t)(phys & 0x1FFFFF);
+}
+
+void gfx_set_bpp(uint32_t bpp) { fb_bpp = bpp; }
+
 void gfx_init(uint64_t addr, uint32_t pitch, uint32_t width, uint32_t height) {
-    fb = (uint32_t*)(uintptr_t)addr;
+    fb = (uint32_t*)(uintptr_t)map_framebuffer(addr, pitch * height);
     pitch_pixels = pitch / 4;
+    pitch_bytes = pitch;
     if (width > MAX_FB_W) width = MAX_FB_W;
     if (height > MAX_FB_H) height = MAX_FB_H;
     screen_w = width;
@@ -79,6 +120,16 @@ void gfx_init(uint64_t addr, uint32_t pitch, uint32_t width, uint32_t height) {
 
 void gfx_flip(void) {
     if (!fb || screen_w == 0 || screen_h == 0) return;
+    if (fb_bpp == 24) {   /* some UEFI modes are 24-bit */
+        for (uint32_t y = 0; y < screen_h; y++) {
+            volatile uint8_t* d = (volatile uint8_t*)fb + y * pitch_bytes;
+            const uint32_t* s = backbuffer + y * screen_w;
+            for (uint32_t x = 0; x < screen_w; x++, d += 3) {
+                d[0] = s[x]; d[1] = s[x] >> 8; d[2] = s[x] >> 16;
+            }
+        }
+        return;
+    }
     if (pitch_pixels == screen_w) {
         uint32_t count = screen_w * screen_h;
         uint32_t* dst = fb;

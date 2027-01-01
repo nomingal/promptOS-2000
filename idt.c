@@ -123,6 +123,24 @@ void idt_init(void) {
     idt_load((uint32_t)&idt_ptr);
 }
 
+int polled_mode;
+
+/* hlt on BIOS; on UEFI read the PS/2 controller directly */
+void cpu_idle(void) {
+    extern volatile uint8_t mouse_buttons;
+    if (!polled_mode) { __asm__ volatile("hlt"); return; }
+    __asm__ volatile("pause");
+    extern void usb_poll(void);
+    usb_poll();
+    uint8_t before = mouse_buttons;
+    for (int n = 0; n < 64 && mouse_buttons == before; n++) {
+        uint8_t st = inb(0x64);
+        if (st == 0xFF || !(st & 1)) return;
+        isr_t h = interrupt_handlers[(st & 0x20) ? 44 : 33];
+        if (h) h(0); else inb(0x60);
+    }
+}
+
 void register_interrupt_handler(uint8_t n, isr_t handler) {
     interrupt_handlers[n] = handler;
 }

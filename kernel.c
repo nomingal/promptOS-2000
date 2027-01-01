@@ -1,3 +1,4 @@
+#include "usb.h"
 #include <stdint.h>
 #include "gdt.h"
 #include "idt.h"
@@ -191,7 +192,7 @@ static void set_minimized(int id, int min) {
         anim_on = 1;
         render_desktop();
         uint32_t until = timer_get_ticks() + 2;
-        while (timer_get_ticks() < until) __asm__ volatile("hlt");
+        while (timer_get_ticks() < until) cpu_idle();
     }
     anim_on = 0;
     win->minimized = min;
@@ -1025,13 +1026,42 @@ static void render_desktop(void) {
     gfx_flip();
 }
 
+/* grub.cfg passes $grub_platform: "pc" = BIOS, anything else = UEFI */
+static int booted_by_bios(const multiboot_info_t* mbi) {
+    if (!(mbi->flags & 4)) return 0;
+    for (const char* c = (const char*)(uintptr_t)mbi->cmdline; *c; c++)
+        if (c[0] == ' ' && c[1] == 'p' && c[2] == 'c') return 1;
+    return 0;
+}
+
+/* first free RAM at/above 32 MB big enough for the back buffer (from the
+   firmware memory map); also returns the total usable RAM in MB */
+static uint32_t scan_memory(const multiboot_info_t* mbi, uint32_t need, uint32_t* total_mb) {
+    uint64_t total = 0;
+    uint32_t found = 0;
+    for (uint32_t off = 0; (mbi->flags & 0x40) && off < mbi->mmap_length;) {
+        const uint32_t* e = (const uint32_t*)(uintptr_t)(mbi->mmap_addr + off);
+        uint64_t base = e[1] | ((uint64_t)e[2] << 32), len = e[3] | ((uint64_t)e[4] << 32);
+        off += e[0] + 4;
+        if (e[5] != 1) continue;
+        total += len;
+        uint64_t start = base < 0x2000000 ? 0x2000000 : base;
+        if (!found && start + need <= base + len && start + need < 0xC0000000u) found = (uint32_t)start;
+    }
+    *total_mb = (uint32_t)((total + 0xFFFFF) >> 20);
+    return found ? found : 0x2000000;
+}
+
 void kmain(multiboot_info_t* mbi) {
+    int bios = booted_by_bios(mbi);
+    polled_mode = !bios;
     gdt_init();
     idt_init();
+    gfx_set_bpp(mbi->framebuffer_bpp);
     gfx_init(mbi->framebuffer_addr, mbi->framebuffer_pitch,
              mbi->framebuffer_width, mbi->framebuffer_height);
 
-    total_ram_mb = (mbi->mem_upper / 1024) + 1;
+    { uint32_t mb; gfx_set_backbuffer(scan_memory(mbi, 2560 * 1600 * 4, &mb)); total_ram_mb = mb; }
 
     windows[0] = (window_t){0, ICON_ABOUT, "About promptOS 2000", 110, 90, 450, 250, 1, 0, 0, 0, 0, 0, 0};
     windows[1] = (window_t){1, ICON_NOTEPAD, notepad_window_title(), 240, 220, 450, 260, 0, 0, 0, 0, 0, 0, 0};
@@ -1043,11 +1073,12 @@ void kmain(multiboot_info_t* mbi) {
     keyboard_init();
     mouse_init();
     extern uint8_t bios_boot_drive;
-    if (((uint32_t*)mbi)[0] & 2) bios_boot_drive = ((uint32_t*)mbi)[3] >> 24;
+    if (bios && (((uint32_t*)mbi)[0] & 2)) bios_boot_drive = ((uint32_t*)mbi)[3] >> 24;
+    if (polled_mode) usb_init();   /* before storage: it finds the pendrive. BIOS boot keeps the firmware drivers */
     storage_init(); /* Detect ATA disks and scan their MBR partition tables. */
     explorer_init();
 
-    __asm__ volatile("sti");
+    if (!polled_mode) __asm__ volatile("sti");
 
     uint32_t blink = 0;
     while (1) {
@@ -1058,6 +1089,6 @@ void kmain(multiboot_info_t* mbi) {
             ui_dirty = 0;
             render_desktop();
         }
-        __asm__ volatile("hlt");
+        cpu_idle();
     }
 }

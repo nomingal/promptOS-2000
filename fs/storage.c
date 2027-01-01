@@ -3,6 +3,9 @@
 #include "fat32.h"
 #include "../drivers/ata.h"
 #include "../ports.h"
+#include "../usb.h"
+
+#define USB_DRIVE 0x40   /* 0x40.. = USB, 0x80.. = BIOS, below = ATA */
 
 static void serial_init(void)
 {
@@ -98,6 +101,12 @@ static int bios_read(uint8_t drive, uint32_t lba, uint8_t count, void *buffer)
     return 0;
 }
 
+static void copy_model(char *dst)
+{
+    const char *s = "USB disk";
+    while ((*dst++ = *s++)) {}
+}
+
 /* add the boot pendrive/disk, unless ATA already sees the same disk */
 static void add_boot_drive(void)
 {
@@ -127,6 +136,17 @@ void storage_init(void)
 
     device_count = ata_init_devices(devices, BLOCK_MAX_DEVICES);
     add_boot_drive();
+
+    /* USB sticks go first, so the pendrive is drive C: */
+    for (i = usb_disk_count() - 1; i >= 0; --i) {
+        if (device_count >= BLOCK_MAX_DEVICES) break;
+        for (j = device_count; j > 0; --j) devices[j] = devices[j - 1];
+        devices[0].present = 1;
+        devices[0].drive = (uint8_t)(USB_DRIVE + i);
+        devices[0].sector_count = usb_disk_sectors(i);
+        copy_model(devices[0].model);
+        ++device_count;
+    }
 
     serial_str("ATA disks: ");
     serial_char((char)('0' + device_count));
@@ -258,16 +278,32 @@ const block_device_t *block_device_get(int index)
 int block_read(uint8_t drive, uint32_t lba, uint8_t count, void *buffer)
 {
     if (drive >= 0x80) return bios_read(drive, lba, count, buffer);
+    if (drive >= USB_DRIVE) return usb_disk_read(drive - USB_DRIVE, lba, count, buffer);
     return ata_read_sectors(drive, lba, count, buffer);
 }
 
 int block_write(uint8_t drive, uint32_t lba, uint8_t count,
                 const void *buffer)
 {
-    if (drive >= 0x80) return -1;
+    if (drive >= USB_DRIVE) return -1;
     return ata_write_sectors(drive, lba, count, buffer);
 }
 
+static uint32_t le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static void add_partition(int d, uint32_t first, uint32_t sectors)
+{
+    partition_t *p;
+    if (partition_counts[d] >= PARTITION_MAX) return;
+    p = &partitions[d][partition_counts[d]++];
+    p->present = 1;
+    p->type = 0x0C;          /* fat32_mount still validates the boot sector */
+    p->bootable = 0;
+    p->first_lba = first;
+    p->sector_count = sectors;
+}
 int partition_scan(uint8_t drive)
 {
     int i;
@@ -295,6 +331,21 @@ int partition_scan(uint8_t drive)
         return 0;
     }
 
+    /* whole stick formatted as FAT32, without a partition table */
+    if (sector_buffer[82] == 'F' && sector_buffer[83] == 'A' && sector_buffer[84] == 'T' && sector_buffer[85] == '3') {
+        add_partition(device_index, 0, devices[device_index].sector_count);
+        return 0;
+    }
+    if (sector_buffer[450] == 0xEE) {          /* GPT: first four entries */
+        if (block_read(drive, 2, 1, sector_buffer) < 0) return -1;
+        for (i = 0; i < 4; ++i) {
+            const uint8_t *e = &sector_buffer[i * 128];
+            uint32_t first = le32(e + 32), last = le32(e + 40);
+            if (le32(e) && !le32(e + 36) && !le32(e + 44) && last >= first)
+                add_partition(device_index, first, last - first + 1);
+        }
+        return 0;
+    }
     for (i = 0; i < 4; ++i) {
         const uint8_t *entry = &sector_buffer[446 + (i * 16)];
         uint32_t start_lba;

@@ -13,6 +13,8 @@ typedef struct {
 typedef void (*isr_t)(registers_t*);
 
 void idt_init(void);
+extern int polled_mode;
+void cpu_idle(void);
 void register_interrupt_handler(uint8_t n, isr_t handler);
 
 #endif
